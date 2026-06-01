@@ -166,14 +166,25 @@ class PPOFlow(nn.Module):
         if network_path:
             print(f"network_path={network_path}, self.device={self.device}")
             model_data = torch.load(network_path, map_location=self.device, weights_only=True)
-            actor_network_data = {k.replace("network.", ""): v for k, v in model_data["model"].items()}
-            if use_ema:
+            if "policy" in model_data:
+                actor_network_data = {
+                    k.replace("network.", ""): v for k, v in model_data["policy"].items()
+                }
+            else:
+                actor_network_data = {
+                    k.replace("network.", ""): v for k, v in model_data["model"].items()
+                }
+
+            if use_ema and "ema" in model_data:
                 ema_actor_network_data = {k.replace("network.", ""): v for k, v in model_data["ema"].items()}
                 self.actor_old.load_state_dict(ema_actor_network_data)
                 logging.info("Loaded ema actor policy from %s", network_path)
             else:
                 self.actor_old.load_state_dict(actor_network_data)
-                logging.info("Loaded actor policy from %s", network_path)
+                if use_ema and "ema" not in model_data:
+                    logging.info("use_ema=True but no 'ema' key found. Loaded actor policy from %s instead.", network_path)
+                else:
+                    logging.info("Loaded actor policy from %s", network_path)
             print(f"actor_network_data={actor_network_data.keys()}")
         else:
             logging.warning("No actor policy path provided. Not loading any actor policy. Start from randomly initialized policy.")
@@ -562,6 +573,5 @@ class PPOFlow(nn.Module):
             noise_std.item(),
             newvalues.mean().item(),
         )
-
 
 
