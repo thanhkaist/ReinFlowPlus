@@ -204,7 +204,9 @@ def make_async(
         # add wrappers
         if wrappers is not None:
             for wrapper, args in wrappers.items():
-                env = wrapper_dict[wrapper](env, **args)
+                # render_gpu_device_id is consumed by robomimic / robosuite, not by wrappers.
+                filtered_args = {k: v for k, v in args.items() if k != "render_gpu_device_id"}
+                env = wrapper_dict[wrapper](env, **filtered_args)
         
         if 'kitchen' in env_name.lower():
             # Currently we do not support rendering for kitchen environments. 

@@ -93,7 +93,7 @@ class FlowMLP(nn.Module):
             out_activation_type=out_activation_type,
             use_layernorm=use_layernorm,
         )
-    
+
     def forward(
         self,
         action,
@@ -161,7 +161,7 @@ class FlowMLP(nn.Module):
         if save_chains:
             return x_hat, x_chain
         return x_hat
-    
+
     
 class ExploreNoiseNet(nn.Module):
     '''
@@ -470,7 +470,51 @@ class VisionFlowMLP(nn.Module):
             out_activation_type=out_activation_type,
             use_layernorm=use_layernorm,
         )
-    
+
+    def encode_obs(self, cond: dict):
+        """Encode image observations once for candidate-based inference."""
+        B = cond["state"].shape[0]
+        _, T_rgb, C, H, W = cond["rgb"].shape
+        state = cond["state"].view(B, -1)
+        rgb = cond["rgb"][:, -self.img_cond_steps :]
+
+        if self.num_img > 1:
+            rgb = rgb.reshape(B, T_rgb, self.num_img, 3, H, W)
+            rgb = einops.rearrange(rgb, "b t n c h w -> b n (t c) h w")
+        elif self.num_img == 1:
+            rgb = einops.rearrange(rgb, "b t c h w -> b (t c) h w")
+        else:
+            raise ValueError(f"self.num_img={self.num_img} <1. ")
+
+        rgb = rgb.float()
+
+        if self.num_img == 2:
+            rgb1 = rgb[:, 0]
+            rgb2 = rgb[:, 1]
+            if self.augment:
+                rgb1 = self.aug(rgb1)
+                rgb2 = self.aug(rgb2)
+            feat1 = self.backbone.forward(rgb1)
+            feat1 = self.compress1.forward(feat1, state)
+            feat2 = self.backbone.forward(rgb2)
+            feat2 = self.compress2.forward(feat2, state)
+            feat = torch.cat([feat1, feat2], dim=-1)
+        elif self.num_img == 1:
+            if self.augment:
+                rgb = self.aug(rgb)
+            feat = self.backbone.forward(rgb)
+            if isinstance(self.compress, SpatialEmb):
+                feat = self.compress.forward(feat, state)
+            else:
+                feat = feat.flatten(1, -1)
+                feat = self.compress(feat)
+        else:
+            raise NotImplementedError(
+                f"num_img={self.num_img} Currently we only support 1 or 2 image inputs"
+            )
+
+        return torch.cat([feat, state], dim=-1)
+
     def forward(
         self,
         action,
@@ -491,53 +535,13 @@ class VisionFlowMLP(nn.Module):
         TODO long term: more flexible handling of cond
         """
         B, Ta, Da = action.shape
-        _, T_rgb, C, H, W = cond["rgb"].shape
         # flatten chunk
         action = action.view(B, -1)
 
-        # flatten history (proprioception, here we use the raw input without encoding)
-        state = cond["state"].view(B, -1)
-
-        # Take recent images --- sometimes we want to use fewer img_cond_steps than cond_steps (e.g., 1 image but 3 prio)
-        rgb = cond["rgb"][:, -self.img_cond_steps :]
-        # concatenate images in cond by channels
-        if self.num_img >1:
-            rgb = rgb.reshape(B, T_rgb, self.num_img, 3, H, W)
-            rgb = einops.rearrange(rgb, "b t n c h w -> b n (t c) h w")
-        elif self.num_img==1:
-            rgb = einops.rearrange(rgb, "b t c h w -> b (t c) h w")
+        if "_precomputed_feat" in cond:
+            cond_encoded = cond["_precomputed_feat"]
         else:
-            raise ValueError(f"self.num_img={self.num_img} <1. ")
-        # convert rgb to float32 for augmentation
-        rgb = rgb.float()
-        
-        # visual and proprioceptive embeddings: get vit output - pass in two images separately
-        if self.num_img ==2:  # TODO: properly handle multiple images
-            rgb1 = rgb[:, 0]
-            rgb2 = rgb[:, 1]
-            if self.augment:
-                rgb1 = self.aug(rgb1)
-                rgb2 = self.aug(rgb2)
-            feat1 = self.backbone.forward(rgb1)
-            feat1 = self.compress1.forward(feat1, state)
-            
-            feat2 = self.backbone.forward(rgb2)
-            feat2 = self.compress2.forward(feat2, state)
-            
-            feat = torch.cat([feat1, feat2], dim=-1)
-        elif self.num_img ==1:  # single image
-            if self.augment:
-                rgb = self.aug(rgb)
-            feat = self.backbone.forward(rgb)
-            # compress
-            if isinstance(self.compress, SpatialEmb):
-                feat = self.compress.forward(feat, state)
-            else:
-                feat = feat.flatten(1, -1)
-                feat = self.compress(feat)
-        else:
-            raise NotImplementedError(f"num_img={self.num_img} Currently we only support 1 or 2 image inputs")
-        cond_encoded = torch.cat([feat, state], dim=-1)   # visual and proprioception inputs. 
+            cond_encoded = self.encode_obs(cond)
 
         # time embedding
         time = time.view(B, 1)
