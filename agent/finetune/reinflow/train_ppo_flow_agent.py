@@ -421,7 +421,9 @@ class TrainPPOFlowAgent(TrainPPOAgent):
                                                     clip_intermediate_actions=self.clip_intermediate_actions,
                                                     account_for_initial_stochasticity=self.account_for_initial_stochasticity,
                                                     trust_region_mode=self.trust_region_mode,
-                                                    spo_clip_coef=self.spo_clip_coef
+                                                    spo_clip_coef=self.spo_clip_coef,
+                                                    fpo_inds=getattr(self, '_fpo_inds_b', None),
+                                                    fpo_clip_coef=self.fpo_clip_coef
                                                     )
             self.approx_kl = approx_kl
             if verbose:
@@ -437,6 +439,8 @@ class TrainPPOFlowAgent(TrainPPOAgent):
             
             clipfracs_list += [clipfrac]
             noise_std_list += [noise_std]
+            for key, value in ratio_metrics.items():
+                ratio_metrics_lists.setdefault(key, []).append(value)
             
             # update policy and critic
             self.actor_optimizer.zero_grad()
@@ -466,6 +470,10 @@ class TrainPPOFlowAgent(TrainPPOAgent):
         
         clip_fracs=np.mean(clipfracs_list)
         noise_stds=np.mean(noise_std_list)
+        self.ratio_metrics_avg = {
+            key: float(np.nanmean(values)) if not np.all(np.isnan(values)) else float('nan')
+            for key, values in ratio_metrics_lists.items()
+        }
         self.train_ret_dict = {
                 "loss": loss,
                 "pg loss": pg_loss,
@@ -491,5 +499,47 @@ class TrainPPOFlowAgent(TrainPPOAgent):
                 "noise_std": noise_stds,
                 "Q_values": Q_values
             }
+        self.train_ret_dict.update(self.ratio_metrics_avg)
+
+    # E3 instrumentation: per-iteration CSV so ratio statistics can be compared
+    # across K without parsing result.pkl or wandb.
+    def log(self, train_prt_str_additional="", train_log_dict_additional={}):
+        super().log(train_prt_str_additional, train_log_dict_additional)
+        self._write_train_log_csv()
+
+    def _write_train_log_csv(self):
+        import csv
+        csv_path = os.path.join(self.logdir, "train_log.csv")
+        columns = [
+            "itr", "step", "is_eval", "return_avg", "return_std", "success_rate",
+            "clip_frac", "oob_frac@0.01", "oob_frac@0.05", "oob_frac@0.1", "oob_frac@0.2",
+            "var_log_r", "mean_abs_log_r", "var_log_r_joint", "mean_abs_log_r_joint",
+            "kl", "entropy", "noise_std", "ratio_mean",
+        ]
+        row = {
+            "itr": self.itr,
+            "step": self.cnt_train_step,
+            "is_eval": int(self.eval_mode),
+            "return_avg": float(self.buffer.avg_episode_reward),
+            "return_std": float(self.buffer.std_episode_reward),
+            "success_rate": float(self.buffer.success_rate),
+        }
+        if not self.eval_mode and hasattr(self, "train_ret_dict"):
+            trd = self.train_ret_dict
+            row.update({key: trd.get(key, float('nan')) for key in columns[6:15]})
+            entropy_loss = trd.get("entropy_loss", float('nan'))
+            row["kl"] = trd.get("approx kl", float('nan'))
+            row["entropy"] = -float(entropy_loss) if entropy_loss == entropy_loss else float('nan')
+            row["noise_std"] = trd.get("noise_std", float('nan'))
+            row["ratio_mean"] = trd.get("ratio", float('nan'))
+        for key, value in row.items():
+            if isinstance(value, torch.Tensor):
+                row[key] = value.item()
+        write_header = not os.path.exists(csv_path)
+        with open(csv_path, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=columns, restval="")
+            if write_header:
+                writer.writeheader()
+            writer.writerow(row)
     
     

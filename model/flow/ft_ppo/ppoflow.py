@@ -33,6 +33,7 @@ from collections import namedtuple
 from typing import Tuple
 from torch.distributions.normal import Normal
 from model.flow.mlp_flow import FlowMLP, NoisyFlowMLP
+from util.ratio_metrics import compute_ratio_metrics
 Sample = namedtuple("Sample", "trajectories chains")
 
 class PPOFlow(nn.Module):
@@ -440,6 +441,18 @@ class PPOFlow(nn.Module):
             log.info(f"oldlogprobs.min={oldlogprobs.min():5.3f}, max={oldlogprobs.max():5.3f}, std={oldlogprobs.std():5.3f}")
             log.info(f"newlogprobs.min={newlogprobs.min():5.3f}, max={newlogprobs.max():5.3f}, std={newlogprobs.std():5.3f}")
 
+        # Unnormalized, unclamped joint log ratio of the whole denoising chain.
+        # newlogprobs/oldlogprobs may be normalized by the number of logprob steps
+        # (K, +1 with initial stochasticity) and by act_dim_total; undo both so
+        # Var[log r] is comparable across K (E3 mechanism statistic).
+        with torch.no_grad():
+            joint_scale = 1.0
+            if normalize_denoising_horizon:
+                joint_scale *= self.inference_steps + (1 if account_for_initial_stochasticity else 0)
+            if normalize_act_space_dimension:
+                joint_scale *= self.act_dim_total
+            logratio_joint = (newlogprobs - oldlogprobs) * joint_scale
+
         # Clamp logprobs
         newlogprobs = newlogprobs.clamp(min=self.logprob_min, max=self.logprob_max)
         oldlogprobs = oldlogprobs.clamp(min=self.logprob_min, max=self.logprob_max)
@@ -459,6 +472,12 @@ class PPOFlow(nn.Module):
         # ====== KL & CLIPFRAC ======
         with torch.no_grad():
             approx_kl = ((ratio - 1) - logratio).mean()
+            ratio_metrics = compute_ratio_metrics(
+                logratio=logratio,
+                clip_coef=self.clip_ploss_coef,
+                trust_region_mode=trust_region_mode,
+                logratio_joint=logratio_joint,
+            )
 
         # ====== POLICY LOSS ======
         if trust_region_mode == "ppo":
@@ -561,6 +580,7 @@ class PPOFlow(nn.Module):
             newlogprobs.std(),
             noise_std.item(),
             newvalues.mean().item(),
+            ratio_metrics,
         )
 
 
