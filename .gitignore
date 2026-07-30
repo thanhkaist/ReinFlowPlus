@@ -1,6 +1,8 @@
 # Custom
-claude_results/    # experiment run outputs (checkpoints, logs, per-run configs) — see CLAUDE.md §2/§5
-claude_basedline/  # third-party baseline code cloned in for E6/E9 comparisons, not our source
+# claude_results/: experiment run outputs (checkpoints, logs, per-run configs) — see CLAUDE.md §2/§5
+claude_results/
+# claude_basedline/: third-party baseline code cloned in for E6/E9 comparisons, not our source
+claude_basedline/
 result/
 wandb/
 wandb_offline/
