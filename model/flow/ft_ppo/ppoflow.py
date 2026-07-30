@@ -495,6 +495,16 @@ class PPOFlow(nn.Module):
 
             clipfrac = 0.0
 
+        elif trust_region_mode == "spo_uniform":
+            # E2 ablation: quadratic penalty WITHOUT the per-sample |A| weighting.
+            # lambda = batch mean of |A| (detached), so the average penalty strength
+            # matches full TrustFlow and only the advantage-adaptivity is removed.
+            lam = advantages.abs().mean().detach()
+            spo_obj = advantages * ratio - (lam / (2.0 * spo_clip_coef)) * (ratio - 1.0) ** 2
+            pg_loss = (-spo_obj).mean()
+
+            clipfrac = 0.0
+
         elif trust_region_mode == "aspo":
             # PPO part
             pg_loss1 = -advantages * ratio
