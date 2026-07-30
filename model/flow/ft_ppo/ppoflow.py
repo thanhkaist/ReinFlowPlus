@@ -303,15 +303,16 @@ class PPOFlow(nn.Module):
             return logprob
     
     @torch.no_grad()
-    def get_actions(self, 
-                    cond:dict, 
-                    eval_mode:bool, 
-                    save_chains=False, 
-                    normalize_denoising_horizon=False, 
+    def get_actions(self,
+                    cond:dict,
+                    eval_mode:bool,
+                    save_chains=False,
+                    normalize_denoising_horizon=False,
                     normalize_act_space_dimension=False,
                     clip_intermediate_actions=True,
                     account_for_initial_stochasticity=True,
-                    ret_logprob=True
+                    ret_logprob=True,
+                    inject_step_noise=True
                     ):
         '''
         inputs:
@@ -344,6 +345,8 @@ class PPOFlow(nn.Module):
         # sample first point
 
         # THANH: if self.eval_mode we zero out the noise for evaluation, so the first point is always the mean of the initial distribution. In this case, we don't need to calculate logprob for the first point since it's always the same and doesn't contribute to policy improvement. If not self.eval_mode, we sample from the initial distribution and calculate logprob accordingly, and also account for the initial stochasticity in policy improvement.
+        # E6 (FPO): inject_step_noise=False gives FPO-style rollouts — stochastic
+        # initial point + deterministic Euler integration, no per-step noise.
         if eval_mode:
             xt = torch.zeros(B, self.horizon_steps, self.action_dim, device=self.device)
             # log_prob at 0 for d-dimensional gaussian with std=1 is -0.5*d*log(2*pi) approximately -1.418*d. 
@@ -371,7 +374,7 @@ class PPOFlow(nn.Module):
             std = nt.unsqueeze(-1).reshape(xt.shape)
             std = self._clamp_sampling_std(std)    # each value in [self.min_sampling_denoising_std, self.max_logprob_denoising_std]
             dist = Normal(xt, std)
-            if not eval_mode:
+            if not eval_mode and inject_step_noise:
                 xt = dist.sample().clamp_(dist.loc - self.randn_clip_value * dist.scale,
                                           dist.loc + self.randn_clip_value * dist.scale).to(self.device)
             
@@ -406,6 +409,115 @@ class PPOFlow(nn.Module):
                 return (xt, x_chain)
             return xt
       
+    # ================= E6: FPO (Flow Policy Optimization) port =================
+    # Faithful port of McAllister et al. (arXiv:2507.21053), official code
+    # akanazawa/fpo playground/src/flow_policy/fpo.py, into the offline->online
+    # fine-tuning setting. Conventions mapped to ReinFlow's (t=0 noise -> t=1
+    # data): x_t = (1-t)*eps + t*a, velocity target a - eps ("u" output mode;
+    # their default eps-supervised mode available via fpo_output_mode).
+    # Their (t, eps) are drawn once per sample at ROLLOUT time; since params do
+    # not change between rollout end and update start, drawing them in
+    # fpo_prepare_iteration() with pre-update params is mathematically identical.
+
+    def fpo_cfm_per_sample_losses(self, velocity_net, cond, actions, t, eps,
+                                  output_mode="u"):
+        """
+        cond: {'state': (B, To, Do)}; actions: (B, Ta, Da);
+        t: (B, N, 1, 1) in [0,1); eps: (B, N, Ta, Da).
+        returns per-(sample, draw) CFM losses (B, N).
+        """
+        B, N = eps.shape[0], eps.shape[1]
+        a = actions.unsqueeze(1)                      # (B,1,Ta,Da)
+        x_t = (1.0 - t) * eps + t * a                 # (B,N,Ta,Da)
+        x_flat = x_t.reshape(B * N, *x_t.shape[2:])
+        t_flat = t.reshape(B * N)
+        cond_flat = {
+            k: v.unsqueeze(1).expand(B, N, *v.shape[1:]).reshape(B * N, *v.shape[1:])
+            for k, v in cond.items()
+        }
+        v_pred = velocity_net.forward(x_flat, t_flat, cond_flat)
+        if isinstance(v_pred, tuple):
+            v_pred = v_pred[0]
+        target = (a - eps).reshape(B * N, *eps.shape[2:])
+        if output_mode == "u":
+            per = ((v_pred - target) ** 2).mean(dim=(-2, -1))
+        elif output_mode == "eps":
+            # their "u_but_supervise_as_eps" mapped to our convention:
+            # eps_pred = x_t - t*... in THEIR t; in ours: x0_pred = x_t - t*v ... =>
+            # eps_pred = x_t - t * v_pred_in_our_conv? Our x_t = (1-t)eps + t a,
+            # v = a - eps  =>  eps = x_t - t*v.  Supervise eps_pred vs eps.
+            eps_pred = x_flat - t.reshape(B * N, 1, 1) * v_pred
+            per = ((eps_pred - eps.reshape(B * N, *eps.shape[2:])) ** 2).mean(dim=(-2, -1))
+        else:
+            raise ValueError(output_mode)
+        return per.reshape(B, N)
+
+    @torch.no_grad()
+    def fpo_prepare_iteration(self, obs, chains, n_samples=8, output_mode="u",
+                              chunk=8192):
+        """Draw (t, eps) once per dataset sample and compute the old-params CFM
+        loss (== rollout-time loss; params unchanged since rollout)."""
+        actions = chains[:, -1]
+        n = actions.shape[0]
+        Ta, Da = actions.shape[1], actions.shape[2]
+        # discretize_t_for_training=True: t from the K-step inference grid
+        grid = torch.linspace(0, 1 - 1 / self.inference_steps, self.inference_steps,
+                              device=self.device)
+        idx = torch.randint(0, self.inference_steps, (n, n_samples), device=self.device)
+        self._fpo_t = grid[idx].reshape(n, n_samples, 1, 1)
+        self._fpo_eps = torch.randn(n, n_samples, Ta, Da, device=self.device)
+        olds = []
+        for s in range(0, n, chunk):
+            e = min(s + chunk, n)
+            olds.append(self.fpo_cfm_per_sample_losses(
+                self.actor_ft.policy,
+                {k: v[s:e] for k, v in obs.items()},
+                actions[s:e], self._fpo_t[s:e], self._fpo_eps[s:e],
+                output_mode=output_mode))
+        self._fpo_old = torch.cat(olds, dim=0)
+        self._fpo_output_mode = output_mode
+
+    def _loss_fpo(self, obs, chains, returns, oldvalues, advantages, fpo_inds,
+                  fpo_clip_coef):
+        actions = chains[:, -1]
+        t = self._fpo_t[fpo_inds]
+        eps = self._fpo_eps[fpo_inds]
+        old = self._fpo_old[fpo_inds]                 # (B, N)
+        new = self.fpo_cfm_per_sample_losses(
+            self.actor_ft.policy, obs, actions, t, eps,
+            output_mode=self._fpo_output_mode)
+        # average_losses_before_exp=True (their default)
+        logratio = old.mean(dim=1) - new.mean(dim=1)
+        logratio = torch.clamp(logratio, -10, 10)     # safety clamp (codebase-wide)
+        ratio = logratio.exp()
+
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+        with torch.no_grad():
+            approx_kl = ((ratio - 1) - logratio).mean()
+            ratio_metrics = compute_ratio_metrics(
+                logratio=logratio, clip_coef=fpo_clip_coef,
+                trust_region_mode="ppo", logratio_joint=None)
+
+        pg_loss1 = -advantages * ratio
+        pg_loss2 = -advantages * torch.clamp(
+            ratio, 1 - fpo_clip_coef, 1 + fpo_clip_coef
+        )
+        pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+        clipfrac = ((ratio - 1.0).abs() > fpo_clip_coef).float().mean().item()
+
+        newvalues = self.critic(obs).view(-1)
+        v_loss = 0.5 * ((newvalues - returns) ** 2).mean()
+        Q_values = oldvalues.mean().item()
+
+        nan = float('nan')
+        entropy_loss = torch.tensor(0.0, device=self.device)
+        bc_loss = torch.tensor(0.0, device=self.device)
+        return (pg_loss, entropy_loss, v_loss, bc_loss,
+                clipfrac, approx_kl.item(), ratio.mean().item(),
+                nan, nan, nan, nan, nan, nan,
+                nan, Q_values, ratio_metrics)
+
     def loss(
         self,
         obs,
@@ -421,9 +533,14 @@ class PPOFlow(nn.Module):
         verbose=True,
         clip_intermediate_actions=True,
         account_for_initial_stochasticity=True,
-        trust_region_mode="spo",      # "ppo" | "spo" | "aspo"
-        spo_clip_coef=0.05
+        trust_region_mode="spo",      # "ppo" | "spo" | "spo_uniform" | "aspo" | "fpo"
+        spo_clip_coef=0.05,
+        fpo_inds=None,
+        fpo_clip_coef=0.05
     ):
+        if trust_region_mode == "fpo":
+            return self._loss_fpo(obs, chains, returns, oldvalues, advantages,
+                                  fpo_inds, fpo_clip_coef)
 
         # ====== LOGPROBS ======
         newlogprobs, entropy, noise_std = self.get_logprobs(

@@ -62,6 +62,10 @@ class TrainPPOFlowAgent(TrainPPOAgent):
         # trust region mode 
         self.trust_region_mode = cfg.train.get('trust_region_mode', 'ppo')
         self.spo_clip_coef = cfg.train.get('spo_clip_coef', 0.05)
+        # E6: FPO port settings (defaults = official repo's FpoConfig)
+        self.fpo_clip_coef = cfg.train.get('fpo_clip_coef', 0.05)
+        self.fpo_n_samples = cfg.train.get('fpo_n_samples', 8)
+        self.fpo_output_mode = cfg.train.get('fpo_output_mode', 'u')
         
         if self.lr_schedule not in ["fixed", "adaptive_kl"]:
             raise ValueError("lr_schedule should be 'fixed' or 'adaptive_kl'")
@@ -278,23 +282,28 @@ class TrainPPOFlowAgent(TrainPPOAgent):
                              clip_intermediate_actions=True,
                              account_for_initial_stochasticity=True):
         # returns: action_samples are still numpy because mujoco engine receives np.
+        # E6 (FPO): rollouts are stochastic-x0 + deterministic Euler (no per-step
+        # noise), matching the official FPO rollout (sde_sigma=0, feather_std=0).
+        inject_step_noise = (self.trust_region_mode != 'fpo')
         if save_chains:
-            action_samples, chains_venv, logprob_venv  = self.model.get_actions(cond, 
-                                                                                eval_mode=self.eval_mode, 
-                                                                                save_chains=save_chains, 
-                                                                                normalize_denoising_horizon=normalize_denoising_horizon, 
-                                                                                normalize_act_space_dimension=normalize_act_space_dimension, 
+            action_samples, chains_venv, logprob_venv  = self.model.get_actions(cond,
+                                                                                eval_mode=self.eval_mode,
+                                                                                save_chains=save_chains,
+                                                                                normalize_denoising_horizon=normalize_denoising_horizon,
+                                                                                normalize_act_space_dimension=normalize_act_space_dimension,
                                                                                 clip_intermediate_actions=clip_intermediate_actions,
-                                                                                account_for_initial_stochasticity=account_for_initial_stochasticity)        # n_envs , horizon_steps , act_dim
+                                                                                account_for_initial_stochasticity=account_for_initial_stochasticity,
+                                                                                inject_step_noise=inject_step_noise)        # n_envs , horizon_steps , act_dim
             return action_samples.cpu().numpy(), chains_venv.cpu().numpy() if ret_device=='cpu' else chains_venv, logprob_venv.cpu().numpy()  if ret_device=='cpu' else logprob_venv
         else:
-            action_samples, logprob_venv  = self.model.get_actions(cond, 
-                                                                   eval_mode=self.eval_mode, 
-                                                                   save_chains=save_chains, 
-                                                                   normalize_denoising_horizon=normalize_denoising_horizon, 
-                                                                   normalize_act_space_dimension=normalize_act_space_dimension, 
+            action_samples, logprob_venv  = self.model.get_actions(cond,
+                                                                   eval_mode=self.eval_mode,
+                                                                   save_chains=save_chains,
+                                                                   normalize_denoising_horizon=normalize_denoising_horizon,
+                                                                   normalize_act_space_dimension=normalize_act_space_dimension,
                                                                    clip_intermediate_actions=clip_intermediate_actions,
-                                                                   account_for_initial_stochasticity=account_for_initial_stochasticity)
+                                                                   account_for_initial_stochasticity=account_for_initial_stochasticity,
+                                                                   inject_step_noise=inject_step_noise)
             return action_samples.cpu().numpy(), logprob_venv.cpu().numpy()  if ret_device=='cpu' else logprob_venv
     
     def get_value(self, cond:dict, device='cpu'):
@@ -337,7 +346,13 @@ class TrainPPOFlowAgent(TrainPPOAgent):
         obs, chains, returns, oldvalues, advantages, oldlogprobs =  self.buffer.make_dataset()
         # Explained variation of future rewards using value function
         self.explained_var = self.buffer.get_explained_var(oldvalues, returns)
-        
+
+        if self.trust_region_mode == 'fpo':
+            # E6: draw (t, eps) once per sample and cache old-params CFM losses
+            self.model.fpo_prepare_iteration({"state": obs}, chains,
+                                             n_samples=self.fpo_n_samples,
+                                             output_mode=self.fpo_output_mode)
+
         self.total_steps = self.n_steps * self.n_envs
         for update_epoch in range(self.update_epochs):
             self.kl_change_too_much = False
@@ -350,17 +365,18 @@ class TrainPPOFlowAgent(TrainPPOAgent):
                 minibatch = (
                     {"state": obs[inds_b]},
                     chains[inds_b],
-                    returns[inds_b], 
+                    returns[inds_b],
                     oldvalues[inds_b],
                     advantages[inds_b],
-                    oldlogprobs[inds_b] 
+                    oldlogprobs[inds_b]
                 )
                 if self.lr_schedule=='fixed' and self.target_kl and self.approx_kl > self.target_kl: # we can also use adaptive KL instead of early stopping.
                     self.kl_change_too_much = True
                     log.warning(f"KL change too much, approx_kl ={self.approx_kl} > {self.target_kl} = target_kl, stop optimization.")
                     break
-                
-                yield update_epoch, batch_id, minibatch    
+
+                self._fpo_inds_b = inds_b
+                yield update_epoch, batch_id, minibatch
 
     def minibatch_generator_repeat(self):
         self.approx_kl = 0.0
@@ -368,7 +384,12 @@ class TrainPPOFlowAgent(TrainPPOAgent):
         obs, chains, returns, oldvalues, advantages, oldlogprobs =  self.buffer.make_dataset()
         # Explained variation of future rewards using value function
         self.explained_var = self.buffer.get_explained_var(oldvalues, returns)
-        
+
+        if self.trust_region_mode == 'fpo':
+            self.model.fpo_prepare_iteration({"state": obs}, chains,
+                                             n_samples=self.fpo_n_samples,
+                                             output_mode=self.fpo_output_mode)
+
         duplicate_multiplier = 10   #self.ft_denoising_steps of PPO diffusion. this is added to strictly align with the batchsize of PPODiffusion.
         
         self.total_steps = self.n_steps * self.n_envs *  duplicate_multiplier
@@ -397,23 +418,25 @@ class TrainPPOFlowAgent(TrainPPOAgent):
                     self.kl_change_too_much = True
                     log.warning(f"KL change too much, approx_kl ={self.approx_kl} > {self.target_kl} = target_kl, stop optimization.")
                     break
-                
+
+                self._fpo_inds_b = batch_inds_b
                 yield update_epoch, batch_id, minibatch
 
     def agent_update(self, verbose=True):
         clipfracs_list = []
         noise_std_list = []
+        ratio_metrics_lists = {}
         for update_epoch, batch_id, minibatch in self.minibatch_generator() if not self.repeat_samples else self.minibatch_generator_repeat():
 
             # minibatch gradient descent
             self.model: PPOFlow
-            
+
             # print(f"minibatch contains {minibatch[0]['state'].shape}. self.n_envs={self.n_envs}")
             pg_loss, entropy_loss, v_loss, bc_loss, \
             clipfrac, approx_kl, ratio, \
             oldlogprob_min, oldlogprob_max, oldlogprob_std, \
                 newlogprob_min, newlogprob_max, newlogprob_std, \
-                noise_std, Q_values= self.model.loss(*minibatch, 
+                noise_std, Q_values, ratio_metrics= self.model.loss(*minibatch,
                                                     use_bc_loss=self.use_bc_loss, 
                                                     bc_loss_type=self.bc_loss_type, normalize_denoising_horizon=self.normalize_denoising_horizon, 
                                                     normalize_act_space_dimension=self.normalize_act_space_dim,
