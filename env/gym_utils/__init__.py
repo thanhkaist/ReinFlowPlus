@@ -170,7 +170,9 @@ def make_async(
                 obs_modality_dict.pop("rgb")
             ObsUtils.initialize_obs_modality_mapping_from_dict(obs_modality_dict)
             if render_offscreen or use_image_obs:
-                os.environ["MUJOCO_GL"] = "egl"
+                # REINFLOW_IMG_GL=osmesa allows CPU rendering when EGL is unusable
+                # (e.g. forked env workers inheriting a parent EGL display).
+                os.environ["MUJOCO_GL"] = os.environ.get("REINFLOW_IMG_GL", "egl")
             with open(robomimic_env_cfg_path, "r") as f:
                 env_meta = json.load(f)
             env_meta["reward_shaping"] = reward_shaping
