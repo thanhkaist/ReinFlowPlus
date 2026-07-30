@@ -29,6 +29,7 @@ python script/run.py --config-dir=cfg/gym/finetune/hopper-v2 --config-name=ft_pp
 """
 import logging
 log = logging.getLogger(__name__)
+import os
 from tqdm import tqdm as tqdm
 import numpy as np
 import torch
@@ -131,6 +132,7 @@ class TrainPPODiffusionAgent(TrainPPOAgent):
         Q_values = oldvalues.mean().item() # appended by ReinFlow Authors
         # Update policy and critic
         clipfracs_list = []
+        ratio_metrics_lists = {}
         self.total_steps = self.n_steps * self.n_envs * self.ft_denoising_steps   # overload. 500 x 40 x 10 = 20_000 x 10 = 200_000 for hopper. 
         for update_epoch in range(self.update_epochs):
             kl_change_too_much = False
@@ -161,13 +163,15 @@ class TrainPPODiffusionAgent(TrainPPOAgent):
                 
                 # minibatch gradient descent
                 self.model: PPODiffusion
-                pg_loss, entropy_loss, v_loss, clipfrac, approx_kl, ratio, bc_loss, eta = self.model.loss(*minibatch, 
-                                                                                                          use_bc_loss=self.use_bc_loss, 
+                pg_loss, entropy_loss, v_loss, clipfrac, approx_kl, ratio, bc_loss, eta, ratio_metrics = self.model.loss(*minibatch,
+                                                                                                          use_bc_loss=self.use_bc_loss,
                                                                                                           reward_horizon=self.reward_horizon)
-                
+
                 loss = pg_loss + entropy_loss * self.ent_coef + v_loss * self.vf_coef + bc_loss * self.bc_coeff
 
                 clipfracs_list += [clipfrac]
+                for key, value in ratio_metrics.items():
+                    ratio_metrics_lists.setdefault(key, []).append(value)
                 
                 # update policy and critic
                 self.actor_optimizer.zero_grad()
@@ -196,7 +200,11 @@ class TrainPPODiffusionAgent(TrainPPOAgent):
             if kl_change_too_much:
                 break
         clip_fracs=np.mean(clipfracs_list)
-        
+        self.ratio_metrics_avg = {
+            key: float(np.nanmean(values)) if not np.all(np.isnan(values)) else float('nan')
+            for key, values in ratio_metrics_lists.items()
+        }
+
         self.train_ret_dict = {
                     "loss": loss,
                     "pg loss": pg_loss,
@@ -210,6 +218,48 @@ class TrainPPODiffusionAgent(TrainPPOAgent):
                     "eta": eta,
                     "Q_values": Q_values
                 }
+        self.train_ret_dict.update(self.ratio_metrics_avg)
+
+    # E4 instrumentation: same per-iteration CSV as train_ppo_flow_agent so DPPO and
+    # DPPO+TrustFlow-penalty runs are analyzed with the same tooling as E3.
+    def log(self, train_prt_str_additional="", train_log_dict_additional={}):
+        super().log(train_prt_str_additional, train_log_dict_additional)
+        self._write_train_log_csv()
+
+    def _write_train_log_csv(self):
+        import csv
+        csv_path = os.path.join(self.logdir, "train_log.csv")
+        columns = [
+            "itr", "step", "is_eval", "return_avg", "return_std", "success_rate",
+            "clip_frac", "oob_frac@0.01", "oob_frac@0.05", "oob_frac@0.1", "oob_frac@0.2",
+            "var_log_r", "mean_abs_log_r", "var_log_r_joint", "mean_abs_log_r_joint",
+            "kl", "entropy", "noise_std", "ratio_mean",
+        ]
+        row = {
+            "itr": self.itr,
+            "step": self.cnt_train_step,
+            "is_eval": int(self.eval_mode),
+            "return_avg": float(self.buffer.avg_episode_reward),
+            "return_std": float(self.buffer.std_episode_reward),
+            "success_rate": float(self.buffer.success_rate),
+        }
+        if not self.eval_mode and hasattr(self, "train_ret_dict"):
+            trd = self.train_ret_dict
+            row.update({key: trd.get(key, float('nan')) for key in columns[6:15]})
+            entropy_loss = trd.get("entropy_loss", float('nan'))
+            row["kl"] = trd.get("approx kl", float('nan'))
+            row["entropy"] = -float(entropy_loss) if entropy_loss == entropy_loss else float('nan')
+            row["noise_std"] = trd.get("eta", float('nan'))
+            row["ratio_mean"] = trd.get("ratio", float('nan'))
+        for key, value in row.items():
+            if isinstance(value, torch.Tensor):
+                row[key] = value.item()
+        write_header = not os.path.exists(csv_path)
+        with open(csv_path, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=columns, restval="")
+            if write_header:
+                writer.writeheader()
+            writer.writerow(row)
 
     def run(self):
         self.init_buffer()

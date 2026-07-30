@@ -41,6 +41,22 @@ import math
 
 log = logging.getLogger(__name__)
 from model.diffusion.diffusion_vpg import VPGDiffusion
+from util.ratio_metrics import compute_ratio_metrics
+
+
+def ppo_clip_pg_loss(ratio, advantages, clip_coef):
+    """DPPO's clipped surrogate. clip_coef may be a scalar or per-sample tensor."""
+    pg_loss1 = -advantages * ratio
+    pg_loss2 = -advantages * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
+    return torch.max(pg_loss1, pg_loss2).mean()
+
+
+def spo_penalty_pg_loss(ratio, advantages, eps):
+    """TrustFlow / SPO quadratic ratio penalty (paper Eq. 11), same granularity as
+    the clip above. eps may be a scalar or per-sample tensor."""
+    return -(
+        advantages * ratio - advantages.abs() / (2 * eps) * (ratio - 1.0) ** 2
+    ).mean()
 
 
 class PPODiffusion(VPGDiffusion):
@@ -54,9 +70,20 @@ class PPODiffusion(VPGDiffusion):
         clip_advantage_lower_quantile: float = 0,
         clip_advantage_upper_quantile: float = 1,
         norm_adv: bool = True,
+        trust_region_mode: str = "ppo",
+        spo_clip_coef: Optional[float] = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
+
+        # E4: objective swap behind one switch. "ppo" = DPPO's clipped surrogate
+        # (default, unchanged); "spo" = TrustFlow quadratic ratio penalty applied at
+        # the same per-(sample, denoising step) granularity DPPO clips at.
+        # spo_clip_coef=None means the penalty's epsilon is the same (possibly
+        # denoising-step-scheduled) clip_ploss_coef DPPO uses — no extra tuning.
+        assert trust_region_mode in ("ppo", "spo"), trust_region_mode
+        self.trust_region_mode = trust_region_mode
+        self.spo_clip_coef = spo_clip_coef
 
         # Whether to normalize advantages within batch
         self.norm_adv = norm_adv
@@ -118,6 +145,9 @@ class PPODiffusion(VPGDiffusion):
         # only backpropagate through the earlier steps (e.g., ones actually executed in the environment)
         newlogprobs = newlogprobs[:, :reward_horizon, :]
         oldlogprobs = oldlogprobs[:, :reward_horizon, :]
+        # number of (chunk step, action dim) terms averaged into each per-sample
+        # logprob below; used to un-normalize the ratio for E4 diagnostics
+        chunk_numel = newlogprobs.shape[-1] * newlogprobs.shape[-2]
 
         # Get the logprobs - batch over B and denoising steps
         newlogprobs = newlogprobs.mean(dim=(-1, -2)).view(-1)
@@ -187,13 +217,29 @@ class PPODiffusion(VPGDiffusion):
             # old_approx_kl = (-logratio).mean()
             approx_kl = ((ratio - 1) - logratio).mean()
             clipfrac = ((ratio - 1.0).abs() > clip_ploss_coef).float().mean().item()
+            # E4 diagnostics: clip_frac always measured against DPPO's clip coef so
+            # both objectives report the same statistic; joint = per-denoising-step
+            # log ratio summed (not averaged) over the chunk dims actually in the loss.
+            ratio_metrics = compute_ratio_metrics(
+                logratio=logratio,
+                clip_coef=clip_ploss_coef,
+                trust_region_mode="ppo",
+                logratio_joint=logratio * chunk_numel,
+            )
+            ratio_metrics["clip_frac"] = clipfrac
 
-        # Policy loss with clipping
-        pg_loss1 = -advantages * ratio
-        pg_loss2 = -advantages * torch.clamp(
-            ratio, 1 - clip_ploss_coef, 1 + clip_ploss_coef
-        )
-        pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+        if self.trust_region_mode == "spo":
+            # TrustFlow / SPO-style quadratic ratio penalty (paper Eq. 11), at the
+            # same granularity DPPO clips at. eps defaults to DPPO's scheduled coef.
+            eps = (
+                self.spo_clip_coef
+                if self.spo_clip_coef is not None
+                else clip_ploss_coef
+            )
+            pg_loss = spo_penalty_pg_loss(ratio, advantages, eps)
+        else:
+            # Policy loss with clipping
+            pg_loss = ppo_clip_pg_loss(ratio, advantages, clip_ploss_coef)
 
         # Value loss optionally with clipping
         newvalues = self.critic(obs).view(-1)
@@ -218,4 +264,5 @@ class PPODiffusion(VPGDiffusion):
             ratio.mean().item(),
             bc_loss,
             eta.mean().item(),
+            ratio_metrics,
         )
