@@ -226,15 +226,22 @@ class TrainPPODiffusionAgent(TrainPPOAgent):
         super().log(train_prt_str_additional, train_log_dict_additional)
         self._write_train_log_csv()
 
+    # See train_ppo_flow_agent.py's RATIO_METRIC_COLUMNS for why this is a named
+    # list rather than a positional slice.
+    RATIO_METRIC_COLUMNS = [
+        "clip_frac", "oob_frac@0.01", "oob_frac@0.05", "oob_frac@0.1", "oob_frac@0.2",
+        "var_log_r", "mean_abs_log_r", "var_log_r_joint", "mean_abs_log_r_joint",
+        "oob_frac_joint@0.01", "oob_frac_joint@0.05", "oob_frac_joint@0.1", "oob_frac_joint@0.2",
+    ]
+
     def _write_train_log_csv(self):
         import csv
         csv_path = os.path.join(self.logdir, "train_log.csv")
-        columns = [
-            "itr", "step", "is_eval", "return_avg", "return_std", "success_rate",
-            "clip_frac", "oob_frac@0.01", "oob_frac@0.05", "oob_frac@0.1", "oob_frac@0.2",
-            "var_log_r", "mean_abs_log_r", "var_log_r_joint", "mean_abs_log_r_joint",
-            "kl", "entropy", "noise_std", "ratio_mean",
-        ]
+        columns = (
+            ["itr", "step", "is_eval", "return_avg", "return_std", "success_rate"]
+            + self.RATIO_METRIC_COLUMNS
+            + ["kl", "entropy", "noise_std", "ratio_mean"]
+        )
         row = {
             "itr": self.itr,
             "step": self.cnt_train_step,
@@ -245,7 +252,7 @@ class TrainPPODiffusionAgent(TrainPPOAgent):
         }
         if not self.eval_mode and hasattr(self, "train_ret_dict"):
             trd = self.train_ret_dict
-            row.update({key: trd.get(key, float('nan')) for key in columns[6:15]})
+            row.update({key: trd.get(key, float('nan')) for key in self.RATIO_METRIC_COLUMNS})
             entropy_loss = trd.get("entropy_loss", float('nan'))
             row["kl"] = trd.get("approx kl", float('nan'))
             row["entropy"] = -float(entropy_loss) if entropy_loss == entropy_loss else float('nan')

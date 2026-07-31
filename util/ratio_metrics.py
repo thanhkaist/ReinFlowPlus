@@ -42,4 +42,18 @@ def compute_ratio_metrics(
     if logratio_joint is not None:
         metrics["var_log_r_joint"] = logratio_joint.var(unbiased=False).item()
         metrics["mean_abs_log_r_joint"] = logratio_joint.abs().mean().item()
+        # Paper-faithful statistic: ReinFlow Eq. 7 defines the joint log-likelihood
+        # of the denoising chain as a SUM over K (+1) steps, not the mean the code
+        # actually uses in the PPO ratio (normalize_denoising_horizon=True divides
+        # by K+1 -- see docs/e3_clip_vs_K.md). ratio_joint = exp(logratio_joint) is
+        # what a PPO clip/oob check would see if applied directly to Eq. 7's sum,
+        # letting us compare against the paper's own equations rather than only
+        # against the code's internally-normalized ratio. Clamped before exp()
+        # purely for numerical safety (matches the primary ratio's clamp in
+        # ppoflow.py loss()); unlike var/mean_abs above, this is not used for any
+        # magnitude estimate, only for the >tau comparison, so saturating at a
+        # huge-but-finite ratio changes no oob_frac_joint verdict.
+        ratio_joint = torch.clamp(logratio_joint, -30, 30).exp()
+        for tau in OOB_THRESHOLDS:
+            metrics[f"oob_frac_joint@{tau}"] = ((ratio_joint - 1.0).abs() > tau).float().mean().item()
     return metrics

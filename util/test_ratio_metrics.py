@@ -48,6 +48,36 @@ def test_joint_logratio_passthrough():
     approx(m["var_log_r_joint"] / max(m["var_log_r"], 1e-12), 576.0, tol=1e-2)
 
 
+def test_oob_frac_joint_matches_manual_calc():
+    # oob_frac_joint@tau must equal a direct threshold check on exp(logratio_joint),
+    # not on the normalized logratio -- this is the paper-faithful (Eq. 7 sum) stat.
+    logratio = torch.zeros(6)  # normalized ratio stays exactly at 1 (in-band) throughout
+    joint = torch.log(torch.tensor([1.0, 1.03, 0.97, 1.07, 0.8, 1.25]))
+    m = compute_ratio_metrics(logratio, 0.05, "ppo", logratio_joint=joint)
+    approx(m["oob_frac_joint@0.01"], 5 / 6)
+    approx(m["oob_frac_joint@0.05"], 3 / 6)
+    approx(m["oob_frac_joint@0.1"], 2 / 6)
+    approx(m["oob_frac_joint@0.2"], 1 / 6)
+    # and the normalized-ratio oob_frac (unaffected by joint) stays at 0
+    approx(m["oob_frac@0.01"], 0.0)
+
+
+def test_oob_frac_joint_absent_without_joint_arg():
+    m = compute_ratio_metrics(torch.zeros(4), 0.05, "ppo")
+    assert "oob_frac_joint@0.01" not in m
+
+
+def test_oob_frac_joint_handles_large_magnitude_without_nan():
+    # logratio_joint is unnormalized/unclamped and can be large (K * act_dim
+    # undone); exp() must not produce nan/inf that corrupts the fraction.
+    joint = torch.tensor([50.0, -50.0, 0.0, 0.001])
+    m = compute_ratio_metrics(torch.zeros(4), 0.05, "ppo", logratio_joint=joint)
+    for tau in (0.01, 0.05, 0.1, 0.2):
+        v = m[f"oob_frac_joint@{tau}"]
+        assert not math.isnan(v) and not math.isinf(v)
+    approx(m["oob_frac_joint@0.2"], 2 / 4)  # only the two extreme entries trip every tau
+
+
 def test_var_additivity_mimics_compounding():
     # Var[log r] of a sum of K independent per-step log ratios grows linearly in K —
     # the statistic must reflect that when fed joint log ratios of different lengths.
@@ -66,4 +96,7 @@ if __name__ == "__main__":
     test_aspo_has_clip_frac()
     test_joint_logratio_passthrough()
     test_var_additivity_mimics_compounding()
+    test_oob_frac_joint_matches_manual_calc()
+    test_oob_frac_joint_absent_without_joint_arg()
+    test_oob_frac_joint_handles_large_magnitude_without_nan()
     print("All ratio-metric tests passed.")
